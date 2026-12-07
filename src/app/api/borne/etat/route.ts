@@ -124,7 +124,7 @@ export async function POST(req: Request) {
       const combien = await c.query<{ n: number }>(
         "SELECT COUNT(*)::int n FROM produit WHERE compte_id = $1", [borne.compte_id]);
       if (combien.rows[0].n === 0) {
-        adopte = await adopter(c, borne.compte_id, borne.id, borne.lieu_id, r.catalogue_local);
+        adopte = await adopter(c, borne.compte_id, borne.id, r.catalogue_local);
       }
     }
 
@@ -220,8 +220,20 @@ export async function POST(req: Request) {
       await c.query(`
         INSERT INTO canal (borne_id, lane, rangee, colonne, produit_id,
                            quantite, quantite_borne, capacite, releve_le, releve_borne_le)
+        -- UN COMPTEUR NE VAUT QUE POUR UN PRODUIT QU'ON CONNAIT.
+        --
+        -- Une borne sans plan servable vend sa vitrine d'usine, avec des
+        -- quantites de demonstration (4, 3, 2, 5...). On les prenait pour du
+        -- stock : la spire naissait a 5, recevait ensuite un vrai produit, et
+        -- restait a 5 alors qu'elle etait vide. Un SKU que le compte ne connait
+        -- pas — ou le releve de l'echange qui vient d'adopter la vitrine —
+        -- ne dit donc rien : nos livres partent de zero, et la lecture de la
+        -- machine reste vide plutot que fausse.
         SELECT $1, d.lane, (d.lane - 1) / 10 + 1, (d.lane - 1) % 10 + 1,
-               p.id, d.quantite, d.quantite, COALESCE(d.capacite, 10), now(), now()
+               p.id,
+               COALESCE(CASE WHEN p.id IS NOT NULL AND NOT $7::boolean THEN d.quantite END, 0),
+               CASE WHEN p.id IS NOT NULL AND NOT $7::boolean THEN d.quantite END,
+               COALESCE(d.capacite, 10), now(), now()
           FROM unnest($2::int[], $3::text[], $4::int[], $5::int[])
                  AS d(lane, sku, quantite, capacite)
           LEFT JOIN produit p ON p.compte_id = $6 AND p.sku = d.sku
@@ -265,7 +277,7 @@ export async function POST(req: Request) {
          propres.map((ca) => ca.sku ?? null),
          propres.map((ca) => ca.quantite),
          propres.map((ca) => ca.capacite ?? null),
-         borne.compte_id]);
+         borne.compte_id, adopte > 0]);
     }
 
     // 3. Les ventes. Le mouvement n'est cree que si la vente etait nouvelle :
@@ -445,10 +457,12 @@ function venteInvalide(v: unknown): string | null {
 /**
  * Adopte le catalogue d'une borne dans un compte encore vierge.
  *
- * Le stock deja present dans la machine entre par un mouvement d'INVENTAIRE :
- * c'est un solde d'ouverture, et il se lit comme tel dans le grand livre.
+ * ON ADOPTE LE CATALOGUE ET LE PLAN, PAS LES QUANTITES. Ce qu'une borne propose
+ * a un compte vierge est sa vitrine d'usine, et ses quantites sont un decor : en
+ * faire un solde d'ouverture inscrivait quarante unites que personne n'avait
+ * chargees. Les spires naissent vides ; le premier reassort les remplit.
  */
-async function adopter(c: PgClient, compte_id: number, borne_id: number, lieu_id: number,
+async function adopter(c: PgClient, compte_id: number, borne_id: number,
                        cat: CatalogueLocal): Promise<number> {
   const parNom = new Map<string, number>();
   let ordre = 10;
@@ -496,31 +510,20 @@ async function adopter(c: PgClient, compte_id: number, borne_id: number, lieu_id
     if (!spireValide(rangee, colonne)) continue;
     if ((ca.rangee !== undefined && ca.rangee !== rangee)
         || (ca.colonne !== undefined && ca.colonne !== colonne)) continue;
-    const quantite = ca.quantite ?? 0, capacite = ca.capacite ?? 10;
-    if (!Number.isInteger(quantite) || quantite < 0) continue;
+    const capacite = ca.capacite ?? 10;
     if (!Number.isInteger(capacite) || capacite < 1) continue;
     const seuil = Number.isInteger(ca.seuil_bas) && ca.seuil_bas! >= 0 ? ca.seuil_bas! : 2;
     const pid = ca.sku ? parSku.get(String(ca.sku).toUpperCase()) ?? null : null;
     await c.query(`
       INSERT INTO canal (borne_id, lane, rangee, colonne, produit_id, quantite, quantite_borne,
                          capacite, seuil_bas, releve_le, releve_borne_le)
-      VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8, now(), now())
+      VALUES ($1,$2,$3,$4,$5,0,NULL,$6,$7, now(), now())
       ON CONFLICT (borne_id, lane) DO UPDATE
         SET produit_id = EXCLUDED.produit_id, capacite = EXCLUDED.capacite,
-            seuil_bas = EXCLUDED.seuil_bas, quantite = EXCLUDED.quantite,
-            quantite_borne = EXCLUDED.quantite_borne,
+            seuil_bas = EXCLUDED.seuil_bas, quantite = 0, quantite_borne = NULL,
             releve_le = now(), releve_borne_le = now()`,
-      [borne_id, ca.lane, rangee, colonne, pid, quantite, capacite, seuil]);
+      [borne_id, ca.lane, rangee, colonne, pid, capacite, seuil]);
 
-    // Le stock deja en machine devient un solde d'ouverture.
-    if (pid && quantite > 0) {
-      await c.query(`
-        INSERT INTO mouvement (compte_id, produit_id, de_lieu_id, vers_lieu_id, quantite,
-                               motif, lane, note, par, fait_le, confirme_le)
-        VALUES ($1,$2,NULL,$3,$4,'inventaire',$5,'solde d’ouverture — stock trouvé dans la machine',
-                'borne', now(), now())`,
-        [compte_id, pid, lieu_id, quantite, ca.lane]);
-    }
   }
   return n;
 }
